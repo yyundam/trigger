@@ -21,11 +21,13 @@ import java.util.Locale
 
 /**
  * 알람이 울리는 동안: 알람음 + 진동, 중간중간 "내일은 물건 챙기는 날이에요" 를 소리 내 읽어줌.
- * 3분 동안 안 끄면 멈추고 '놓친 알람' 알림을 남김.
+ * 3분 동안 안 끄면 멈췄다가 10분 뒤 다시 울림(총 4번). 그래도 안 끄면 '놓친 알람' 알림을 남김.
  */
 class AlarmService : Service() {
     companion object {
         const val ACTION_SPEAK = "com.damhee.trigger.SPEAK"
+        const val MAX_REPEAT = 3                 // 저절로 다시 울리는 횟수
+        const val REPEAT_GAP_MS = 10 * 60_000L   // 다시 울리기 전 쉬는 시간
     }
 
     private var player: MediaPlayer? = null
@@ -199,7 +201,17 @@ class AlarmService : Service() {
         stopSound()
         stopForeground(STOP_FOREGROUND_REMOVE)
         getSystemService(NotificationManager::class.java).cancel(Notif.RINGING_ID)
-        if (timedOut) AlarmStore.get(this, id)?.let { Notif.missed(this, it) }
+        if (timedOut) AlarmStore.get(this, id)?.let { a ->
+            if (a.rings < MAX_REPEAT) {
+                // 아무도 안 껐으면 10분 쉬고 다시 울림 (처음 포함 총 4번)
+                val n = a.copy(time = System.currentTimeMillis() + REPEAT_GAP_MS, rings = a.rings + 1)
+                AlarmStore.put(this, n)
+                AlarmScheduler.schedule(this, n)
+            } else {
+                AlarmStore.put(this, a.copy(missed = true))
+                Notif.missed(this, a)
+            }
+        }
         super.onDestroy()
     }
 }

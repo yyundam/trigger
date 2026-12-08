@@ -51,11 +51,17 @@ import kotlin.math.sin
 
 /**
  * 2단계:
- *  ① 언제 알려드릴까요? — 날짜 박스(요일 표시) → 시각 박스(오전/오후/저녁 + ＋다른시각). 시각을 누르면 ②로
+ *  ① 언제 알려드릴까요? — 날짜 박스(요일 표시) → 시각판(새벽·오전·오후·저녁, 밤 12시까지). 누르면 ②로
+ *     ⏱ 분까지 정하기 → 하루 전체 시각 → 10분 단위
  *  ② 그때 무엇을 알려드릴까요? — 🎙 말로 하기 / ⌨ 글자로 쓰기. [확인]을 누르면 바로 저장
- *  저장 화면은 5초 동안 보여주고 소리로도 읽어줌
+ *  저장 화면 5초(소리로도 읽어줌) → 예정 목록(방금 넣은 것 강조) 10초 → 끝
+ *  알람 화면에서 "다른 날·시각 고르기"로 오면(EXTRA_EDIT) ①만 고르고 바로 저장
  */
 class MainActivity : Activity() {
+    companion object {
+        const val EXTRA_EDIT = "edit"
+    }
+
     private val INK = 0xFF1F2328.toInt()
     private val SUB = 0xFF6B7280.toInt()
     private val FAINT = 0xFFC9CDD3.toInt()
@@ -76,6 +82,7 @@ class MainActivity : Activity() {
     private var selDate: LocalDate? = null
     private var remindAt: LocalDateTime? = null
 
+    private var editId = -1        // 울린 알람의 시각만 다시 정할 때
     private var askedNotif = false
     private var saving = false
     private val ui = Handler(Looper.getMainLooper())
@@ -88,6 +95,7 @@ class MainActivity : Activity() {
     private lateinit var topBar: LinearLayout
     private lateinit var banner: TextView
     private lateinit var updateBar: TextView
+    private lateinit var missedBar: TextView
     private lateinit var content: LinearLayout
     private lateinit var overlay: FrameLayout
 
@@ -156,13 +164,6 @@ class MainActivity : Activity() {
 
     private fun join(a: String, b: String) = (a + " " + b).trim()
 
-    /** 내일(일) 11/1  또는  11/6(금) */
-    private fun dateText(d: LocalDate): String {
-        val rel = Fmt.rel(d)
-        return if (rel.isNotEmpty()) "$rel(${Fmt.dow(d)}) ${d.monthValue}/${d.dayOfMonth}"
-        else "${d.monthValue}/${d.dayOfMonth}(${Fmt.dow(d)})"
-    }
-
     // ---------- 화면 틀 ----------
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -174,6 +175,8 @@ class MainActivity : Activity() {
 
         Notif.ensureChannels(this)
         AlarmStore.prune(this)
+        editId = intent.getIntExtra(EXTRA_EDIT, -1)
+        if (editId >= 0 && AlarmStore.get(this, editId) == null) editId = -1
 
         tts = TextToSpeech(this) { st ->
             if (st == TextToSpeech.SUCCESS) {
@@ -203,6 +206,13 @@ class MainActivity : Activity() {
             setOnClickListener { onUpdateTap() }
         }
         root.addView(updateBar, lp(MATCH_PARENT, WRAP_CONTENT, 0f, 0, 4))
+        missedBar = tv("", 16f, Color.WHITE, true).apply {
+            background = box(RED, 0, 10)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            visibility = View.GONE
+            setOnClickListener { showList() }
+        }
+        root.addView(missedBar, lp(MATCH_PARENT, WRAP_CONTENT, 0f, 0, 4))
 
         content = col()
         root.addView(content, lp(MATCH_PARENT, 0, 1f, 0, 6))
@@ -237,6 +247,8 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        // 다시 정하러 왔다가 그냥 나가면 알람이 사라지지 않게 10분 뒤로
+        if (editId >= 0 && !saving && AlarmStore.get(this, editId) != null) Actions.snooze(this, editId, 10)
         stopRecognizer()
         ui.removeCallbacksAndMessages(null)
         try {
@@ -250,6 +262,9 @@ class MainActivity : Activity() {
     private fun render() {
         if (step == 2 && remindAt == null) step = 1
         renderTop()
+        val missed = AlarmStore.missed(this).size
+        missedBar.text = "🔕 놓친 알림 ${missed}개 — 눌러서 보기"
+        missedBar.visibility = if (missed > 0 && step == 1 && editId < 0) View.VISIBLE else View.GONE
         content.removeAllViews()
         vFill = null; vSecs = null; vText = null; vHint = null; vMic = null; textInput = null
         if (step == 1) renderWhen()
@@ -264,6 +279,9 @@ class MainActivity : Activity() {
         topBar.removeAllViews()
         if (step == 1) {
             topBar.addView(tv("🔔 잊지마", 23f, INK, true).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL },
+                lp(WRAP_CONTENT, MATCH_PARENT))
+            val ver = try { Updater.current(this) } catch (_: Exception) { 0 }
+            topBar.addView(tv(" v$ver", 13f, FAINT).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL },
                 lp(0, MATCH_PARENT, 1f))
             val now = System.currentTimeMillis()
             val n = AlarmStore.load(this).count { it.time > now }
@@ -284,6 +302,11 @@ class MainActivity : Activity() {
 
     private fun goBack() {
         if (overlay.visibility == View.VISIBLE) return
+        if (editId >= 0) {
+            toast("10분 뒤에 다시 알려드릴게요")
+            finish()
+            return
+        }
         if (step == 2) {
             if (mode != 0) { stopVoice(); hideKeyboard(); mode = 0 } else step = 1
             render()
@@ -337,7 +360,17 @@ class MainActivity : Activity() {
     }
 
     private fun renderWhen() {
-        title("언제 알려드릴까요?", "알람이 울릴 날짜와 시각을 골라주세요")
+        val edit = if (editId >= 0) AlarmStore.get(this, editId) else null
+        if (edit != null) {
+            title("언제 다시 알려드릴까요?", "날짜와 시각을 고르면 바로 저장돼요")
+            val c = Cats.of(edit.cat)
+            content.addView(tv("${c.emoji} ${Fmt.sentence(edit)}", 22f, c.color, true).apply {
+                background = box(CARD, c.color, 16, 2)
+                setPadding(dp(14), dp(10), dp(14), dp(10))
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+            }, lp(MATCH_PARENT, WRAP_CONTENT, 0f, 0, 0, 0, 8))
+        } else title("언제 알려드릴까요?", "알람이 울릴 날짜와 시각을 골라주세요")
 
         // ── 날짜 박스 ──
         val dateBox = col().apply {
@@ -371,35 +404,84 @@ class MainActivity : Activity() {
             setPadding(dp(12), dp(10), dp(12), dp(12))
             alpha = if (active) 1f else 0.4f
         }
-        val head = if (d == null) "② 시각  (날짜를 먼저 눌러주세요)" else "② 시각 — ${dateText(d)}"
+        val head = if (d == null) "② 시각  (날짜를 먼저 눌러주세요)" else "② 시각 — ${Fmt.dateText(d)} · 숫자를 누르세요"
         timeBox.addView(tv(head, 17f, if (active) ACCENT else SUB, true).apply { gravity = Gravity.START },
             lp(MATCH_PARENT, WRAP_CONTENT, 0f, 4, 0, 0, 6))
 
-        val now = LocalDateTime.now()
-        for ((name, period) in listOf("오전" to "am", "오후" to "pm", "저녁" to "ev")) {
-            val rr = row().apply { gravity = Gravity.CENTER_VERTICAL }
-            rr.addView(tv(name, 17f, SUB, true), lp(dp(46), MATCH_PARENT))
-            for (h in AlarmStore.row(this, period)) {
-                val past = d != null && !LocalDateTime.of(d, LocalTime.of(h, 0)).isAfter(now)
-                val b = tv("${h12(h)}시", 22f, if (past) FAINT else INK, true).apply {
-                    background = box(if (past) 0xFFF0F0F0.toInt() else BTN, 0, 14)
-                    if (active && !past) setOnClickListener { pickTime(d!!, LocalTime.of(h, 0)) }
-                }
-                rr.addView(b, lp(0, MATCH_PARENT, 1f, 3, 0, 3))
-            }
-            rr.addView(tv("＋다른\n시각", 14f, ACCENT, true).apply {
-                background = box(ACCENT_BG, 0, 14)
-                if (active) setOnClickListener { showHours(period, d!!) }
-            }, lp(0, MATCH_PARENT, 1f, 3, 0, 3))
-            timeBox.addView(rr, lp(MATCH_PARENT, 0, 1f, 0, 4, 0, 4))
-        }
+        hourBoard(timeBox, d ?: LocalDate.now(), big = false, enabled = active) { x -> pickTime(x) }
+        timeBox.addView(tv("⏱ 분까지 정하기  (예: 7시 40분)", 16f, ACCENT, true).apply {
+            background = box(ACCENT_BG, 0, 14)
+            if (active) setOnClickListener { showMinutePicker(d!!) }
+        }, lp(MATCH_PARENT, dp(48), 0f, 0, 6))
         content.addView(timeBox, lp(MATCH_PARENT, 0, 1f, 0, 10))
     }
 
-    private fun pickTime(d: LocalDate, t: LocalTime) {
-        val x = LocalDateTime.of(d, t)
+    /** 그날의 시각: h=24는 그날 밤 12시(= 다음날 0시) */
+    private fun at(d: LocalDate, h: Int, m: Int = 0): LocalDateTime =
+        if (h >= 24) LocalDateTime.of(d.plusDays(1), LocalTime.of(0, m)) else LocalDateTime.of(d, LocalTime.of(h, m))
+
+    /** 시각판의 줄: (이름, 시들). 새벽 줄은 이미 다 지났으면 뺌 */
+    private fun boardRows(d: LocalDate): List<Pair<String, List<Int>>> {
+        val rows = mutableListOf<Pair<String, List<Int>>>()
+        if (at(d, 5, 50).isAfter(LocalDateTime.now())) rows += "새벽" to (0..5).toList()
+        rows += "오전" to (6..11).toList()
+        rows += "오후" to (12..17).toList()
+        rows += "저녁" to (18..24).toList()
+        return rows
+    }
+
+    private fun hourLabel(h: Int, big: Boolean): String = when {
+        h == 0 -> if (big) "12시" else "12"
+        h == 12 -> if (big) "낮 12시" else "낮12"
+        h == 24 -> if (big) "밤 12시" else "밤12"
+        else -> if (big) "${h12(h)}시" else "${h12(h)}"
+    }
+
+    /** 새벽·오전·오후·저녁 시각판 (7칸 맞춤). 지난 시각은 흐리게, 누를 수 없음 */
+    private fun hourBoard(
+        parent: LinearLayout, d: LocalDate, big: Boolean, enabled: Boolean,
+        lastMinute: Boolean = false, onPick: (LocalDateTime) -> Unit,
+    ) {
+        val now = LocalDateTime.now()
+        for ((name, hours) in boardRows(d)) {
+            if (big) parent.addView(tv(name, 16f, ACCENT, true).apply { gravity = Gravity.START },
+                lp(MATCH_PARENT, WRAP_CONTENT, 0f, 4, 8, 0, 2))
+            val rr = row().apply { gravity = Gravity.CENTER_VERTICAL }
+            if (!big) rr.addView(tv(name, 15f, SUB, true), lp(dp(40), MATCH_PARENT))
+            for (i in 0 until 7) {
+                val h = hours.getOrNull(i)
+                if (h == null) {
+                    rr.addView(View(this), lp(0, MATCH_PARENT, 1f, 2, 0, 2))
+                    continue
+                }
+                // 분까지 정할 때는 그 시의 50분까지 지나야 흐리게
+                val past = !at(d, h, if (lastMinute && h < 24) 50 else 0).isAfter(now)
+                val label = hourLabel(h, big)
+                val size = when {
+                    big -> if (label.length > 3) 15f else 19f
+                    label.length > 2 -> 14f
+                    else -> 20f
+                }
+                val b = tv(label, size, if (past) FAINT else INK, true).apply {
+                    background = box(
+                        if (past) 0xFFF0F0F0.toInt() else if (big) CARD else BTN,
+                        if (big && !past) LINE else 0, 12
+                    )
+                    if (enabled && !past) setOnClickListener { onPick(at(d, h)) }
+                }
+                rr.addView(b, lp(0, MATCH_PARENT, 1f, 2, 0, 2))
+            }
+            parent.addView(rr, if (big) lp(MATCH_PARENT, dp(58)) else lp(MATCH_PARENT, 0, 1f, 0, 3, 0, 3))
+        }
+    }
+
+    private fun pickTime(x: LocalDateTime) {
         if (!x.isAfter(LocalDateTime.now())) {
             toast("이미 지난 시각이에요")
+            return
+        }
+        if (editId >= 0) {
+            saveEdit(x)
             return
         }
         remindAt = x
@@ -408,50 +490,61 @@ class MainActivity : Activity() {
         render()
     }
 
-    /** ＋다른시각: 화면 전체에 시각이 쭉 펼쳐짐. 누르면 그 시각으로 정하고, 줄에서는 가장 가까운 시각이 빠지고 이 시각이 들어감 */
-    private fun showHours(period: String, d: LocalDate) {
-        val (name, hours) = when (period) {
-            "am" -> "오전" to (4..12).toList()
-            "pm" -> "오후" to (12..18).toList()
-            else -> "저녁" to (18..23).toList()
-        }
+    /** ⏱ 분까지 정하기: 하루 전체 시각 → 그 시의 10분 단위 */
+    private fun showMinutePicker(d: LocalDate) {
         val dlg = Dialog(this, android.R.style.Theme_DeviceDefault_Light_NoActionBar)
         val root = col().apply {
             setBackgroundColor(BG)
             setPadding(dp(14), dp(10), dp(14), dp(14))
         }
-        root.addView(tv("◀ 뒤로", 19f, INK, true).apply {
+
+        fun back(onTap: () -> Unit) = tv("◀ 뒤로", 19f, INK, true).apply {
             background = box(CARD, LINE, 24)
             setPadding(dp(18), 0, dp(20), 0)
-            setOnClickListener { dlg.dismiss() }
-        }, lp(WRAP_CONTENT, dp(48)))
-        root.addView(tv("$name 몇 시에 알려드릴까요?", 28f, INK, true).apply { gravity = Gravity.START },
-            lp(MATCH_PARENT, WRAP_CONTENT, 0f, 4, 14, 0, 4))
-        root.addView(tv(dateText(d), 18f, ACCENT, true).apply { gravity = Gravity.START },
-            lp(MATCH_PARENT, WRAP_CONTENT, 0f, 4, 0, 0, 12))
-        val now = LocalDateTime.now()
-        for (r in 0 until 3) {
-            val rr = row()
-            for (c in 0 until 3) {
-                val h = hours.getOrNull(r * 3 + c)
-                if (h == null) {
-                    rr.addView(View(this), lp(0, MATCH_PARENT, 1f, 5, 5, 5, 5))
-                    continue
-                }
-                val past = !LocalDateTime.of(d, LocalTime.of(h, 0)).isAfter(now)
-                val b = tv("${h12(h)}시", 36f, if (past) FAINT else INK, true).apply {
-                    background = box(if (past) 0xFFF0F0F0.toInt() else CARD, if (past) 0 else LINE, 20)
-                    if (!past) setOnClickListener {
-                        dlg.dismiss()
-                        AlarmStore.pushHour(this@MainActivity, period, h)
-                        pickTime(d, LocalTime.of(h, 0))
-                    }
-                }
-                rr.addView(b, lp(0, MATCH_PARENT, 1f, 5, 5, 5, 5))
-            }
-            root.addView(rr, lp(MATCH_PARENT, 0, 1f))
+            setOnClickListener { onTap() }
         }
-        dlg.setContentView(root)
+
+        var showHours: () -> Unit = {}
+
+        fun showMinutes(h: Int) {
+            root.removeAllViews()
+            root.addView(back { showHours() }, lp(WRAP_CONTENT, dp(48)))
+            root.addView(tv("${Fmt.kor(LocalTime.of(h, 0))} 몇 분?", 28f, INK, true).apply { gravity = Gravity.START },
+                lp(MATCH_PARENT, WRAP_CONTENT, 0f, 4, 14, 0, 4))
+            root.addView(tv(Fmt.dateText(d), 18f, ACCENT, true).apply { gravity = Gravity.START },
+                lp(MATCH_PARENT, WRAP_CONTENT, 0f, 4, 0, 0, 12))
+            val now = LocalDateTime.now()
+            val hh = if (h == 0) 12 else h12(h)
+            for (r in 0 until 2) {
+                val rr = row()
+                for (c in 0 until 3) {
+                    val m = (r * 3 + c) * 10
+                    val x = at(d, h, m)
+                    val past = !x.isAfter(now)
+                    val b = tv("$hh:" + "%02d".format(m), 32f, if (past) FAINT else INK, true).apply {
+                        background = box(if (past) 0xFFF0F0F0.toInt() else CARD, if (past) 0 else LINE, 20)
+                        if (!past) setOnClickListener { dlg.dismiss(); pickTime(x) }
+                    }
+                    rr.addView(b, lp(0, MATCH_PARENT, 1f, 5, 5, 5, 5))
+                }
+                root.addView(rr, lp(MATCH_PARENT, dp(110)))
+            }
+        }
+
+        showHours = {
+            root.removeAllViews()
+            root.addView(back { dlg.dismiss() }, lp(WRAP_CONTENT, dp(48)))
+            root.addView(tv("몇 시에 알려드릴까요?", 28f, INK, true).apply { gravity = Gravity.START },
+                lp(MATCH_PARENT, WRAP_CONTENT, 0f, 4, 14, 0, 2))
+            root.addView(tv("${Fmt.dateText(d)} · 시를 누르면 분을 골라요", 17f, ACCENT, true).apply { gravity = Gravity.START },
+                lp(MATCH_PARENT, WRAP_CONTENT, 0f, 4, 0, 0, 4))
+            hourBoard(root, d, big = true, enabled = true, lastMinute = true) { x ->
+                if (x.toLocalDate() != d) { dlg.dismiss(); pickTime(x) } // 밤 12시는 분 없이 바로
+                else showMinutes(x.hour)
+            }
+        }
+        showHours()
+        dlg.setContentView(ScrollView(this).apply { addView(root) })
         dlg.window?.setBackgroundDrawable(ColorDrawable(BG))
         dlg.window?.setLayout(MATCH_PARENT, MATCH_PARENT)
         dlg.show()
@@ -544,7 +637,7 @@ class MainActivity : Activity() {
             background = box(CARD, ACCENT, 16, 2)
             setPadding(dp(14), dp(8), dp(8), dp(8))
         }
-        rw.addView(tv("🔔 ${dateText(r.toLocalDate())} · ${Fmt.kor(r.toLocalTime())}", 19f, ACCENT, true).apply {
+        rw.addView(tv("🔔 ${Fmt.whenText(r)}", 19f, ACCENT, true).apply {
             gravity = Gravity.START or Gravity.CENTER_VERTICAL
         }, lp(0, WRAP_CONTENT, 1f))
         rw.addView(tv("바꾸기", 16f, ACCENT, true).apply {
@@ -918,10 +1011,26 @@ class MainActivity : Activity() {
         showSaved(a, cat)
     }
 
-    /** 크게 "저장되었습니다!!" 5초 + 소리로 읽어줌. [확인]을 누르면 바로 닫힘 */
+    /** 알람 화면에서 "다른 날·시각 고르기"로 왔을 때: 내용은 그대로, 시각만 바꿔 저장 */
+    private fun saveEdit(x: LocalDateTime) {
+        if (saving) return
+        val a = AlarmStore.get(this, editId)
+        if (a == null) {
+            editId = -1
+            remindAt = x; step = 2; mode = 0; render()
+            return
+        }
+        saving = true
+        val n = a.copy(time = Fmt.toMs(x), rings = 0, missed = false)
+        AlarmStore.put(this, n)
+        AlarmScheduler.schedule(this, n)
+        showSaved(n, Cats.of(n.cat))
+    }
+
+    /** 크게 "저장되었습니다!!" 5초 + 소리로 읽어줌 → 예정 목록 */
     private fun showSaved(a: Alarm, cat: Cat) {
         val x = Fmt.ldt(a.time)
-        val whenTxt = "${dateText(x.toLocalDate())} ${Fmt.kor(x.toLocalTime())}"
+        val whenTxt = Fmt.whenText(x, " ")
 
         val card = col().apply {
             gravity = Gravity.CENTER_HORIZONTAL
@@ -932,7 +1041,7 @@ class MainActivity : Activity() {
             background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(GREEN) }
         }, LinearLayout.LayoutParams(dp(100), dp(100)))
         card.addView(tv("저장되었습니다!!", 32f, INK, true), lp(WRAP_CONTENT, WRAP_CONTENT, 0f, 0, 18))
-        card.addView(tv("🔔 ${Fmt.dateLong(x.toLocalDate())}\n${Fmt.kor(x.toLocalTime())}에", 23f, ACCENT, true).apply {
+        card.addView(tv("🔔 ${Fmt.dateLong(Fmt.listDate(x))}\n${Fmt.listTime(x)}에", 23f, ACCENT, true).apply {
             setLineSpacing(0f, 1.15f)
         }, lp(WRAP_CONTENT, WRAP_CONTENT, 0f, 0, 16))
         card.addView(tv("${cat.emoji} “${a.memo}”", 26f, cat.color, true).apply {
@@ -942,7 +1051,7 @@ class MainActivity : Activity() {
         card.addView(tv("알려드릴게요", 21f, INK, true), lp(WRAP_CONTENT, WRAP_CONTENT, 0f, 0, 8))
         val ok = tv("확인 (5)", 21f, Color.WHITE, true).apply {
             background = box(GREEN, 0, 16)
-            setOnClickListener { finish() }
+            setOnClickListener { showUpcoming(a.id) }
         }
         card.addView(ok, lp(MATCH_PARENT, dp(62), 0f, 0, 20))
 
@@ -966,7 +1075,64 @@ class MainActivity : Activity() {
             tts?.speak("$whenTxt 에 ${a.memo} 알려드릴게요", TextToSpeech.QUEUE_FLUSH, null, "saved")
         }
         for (s in 4 downTo 1) ui.postDelayed({ ok.text = "확인 ($s)" }, (5 - s) * 1000L)
-        ui.postDelayed({ if (!isFinishing) finish() }, 5000)
+        ui.postDelayed({ if (!isFinishing) showUpcoming(a.id) }, 5000)
+    }
+
+    /** 저장 뒤 마지막 화면: 예정 목록, 방금 넣은 것은 파란 굵은 테두리. 10초 뒤(또는 확인) 끝 */
+    private var upcomingShown = false
+
+    private fun showUpcoming(newId: Int) {
+        if (upcomingShown || isFinishing) return
+        upcomingShown = true
+        ui.removeCallbacksAndMessages(null)
+        val now = System.currentTimeMillis()
+        val list = AlarmStore.load(this).filter { it.time > now || it.id == newId }.sortedBy { it.time }
+
+        val card = col().apply {
+            background = box(BG, 0, 24)
+            setPadding(dp(12), dp(16), dp(12), dp(14))
+        }
+        card.addView(tv("예정된 알림", 26f, INK, true).apply { gravity = Gravity.START },
+            lp(MATCH_PARENT, WRAP_CONTENT, 0f, 4, 0, 0, 2))
+        card.addView(tv("파란 테두리가 방금 넣은 알림이에요", 15f, ACCENT, true).apply { gravity = Gravity.START },
+            lp(MATCH_PARENT, WRAP_CONTENT, 0f, 4, 0, 0, 6))
+        val items = col()
+        var target: View? = null
+        for (a in list) {
+            val isNew = a.id == newId
+            if (isNew) {
+                items.addView(tv("방금 추가 ▼", 14f, Color.WHITE, true).apply {
+                    background = box(ACCENT, 0, 8)
+                    setPadding(dp(10), dp(2), dp(10), dp(3))
+                }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+                    gravity = Gravity.END; topMargin = dp(8); rightMargin = dp(8)
+                })
+            }
+            val r = alarmRow(a, highlight = isNew, onClick = null)
+            items.addView(r, lp(MATCH_PARENT, WRAP_CONTENT, 0f, 0, if (isNew) 0 else 4, 0, 4))
+            if (isNew) target = r
+        }
+        val scroll = ScrollView(this).apply { addView(items) }
+        card.addView(scroll, lp(MATCH_PARENT, 0, 1f))
+        val ok = tv("확인 (10)", 22f, Color.WHITE, true).apply {
+            background = box(GREEN, 0, 16)
+            setOnClickListener { finish() }
+        }
+        card.addView(ok, lp(MATCH_PARENT, dp(64), 0f, 0, 10))
+
+        overlay.removeAllViews()
+        overlay.addView(card, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT).apply {
+            setMargins(dp(12), dp(24), dp(12), dp(24))
+        })
+        card.alpha = 0f
+        card.animate().alpha(1f).setDuration(200).start()
+        // 방금 넣은 것이 화면 위쪽 1/3쯤 오게
+        scroll.post {
+            val t = target ?: return@post
+            scroll.scrollTo(0, (t.top - scroll.height / 3).coerceAtLeast(0))
+        }
+        for (s in 9 downTo 1) ui.postDelayed({ ok.text = "확인 ($s)" }, (10 - s) * 1000L)
+        ui.postDelayed({ if (!isFinishing) finish() }, 10_000)
     }
 
     // =====================================================
@@ -989,41 +1155,7 @@ class MainActivity : Activity() {
         c0.addView(tv("누르면 지울 수 있어요", 14f, SUB).apply { gravity = Gravity.START }, lp(MATCH_PARENT, WRAP_CONTENT, 0f, 0, 2, 0, 8))
 
         for (a in list) {
-            val x = Fmt.ldt(a.time)
-            val d = x.toLocalDate()
-            val isToday = d == today
-            val past = a.time <= now
-            val c = Cats.of(a.cat)
-            val rel = Fmt.rel(d)
-
-            val r = row().apply {
-                gravity = Gravity.CENTER_VERTICAL
-                background = box(if (isToday) TODAY_BG else CARD, if (isToday) RED else LINE, 14)
-                setPadding(dp(10), dp(12), dp(12), dp(12))
-                setOnClickListener { confirmDelete(a) }
-                if (past) alpha = 0.5f
-            }
-            val left = col().apply { gravity = Gravity.CENTER_HORIZONTAL }
-            if (isToday) {
-                left.addView(tv("오늘", 17f, Color.WHITE, true).apply {
-                    background = box(RED, 0, 8)
-                    setPadding(dp(12), dp(1), dp(12), dp(2))
-                }, lp(WRAP_CONTENT, WRAP_CONTENT))
-            } else if (rel.isNotEmpty()) {
-                left.addView(tv(rel, 17f, ACCENT, true), lp(WRAP_CONTENT, WRAP_CONTENT))
-            }
-            left.addView(tv(Fmt.date(d), 14f, if (isToday) RED else SUB, isToday), lp(WRAP_CONTENT, WRAP_CONTENT, 0f, 0, 2))
-            left.addView(tv(Fmt.kor(x.toLocalTime()), 17f, if (isToday) RED else INK, true), lp(WRAP_CONTENT, WRAP_CONTENT))
-            r.addView(left, lp(dp(100), WRAP_CONTENT))
-
-            val right = col()
-            right.addView(tv("${c.emoji} ${Fmt.sentence(a)}" + if (past) "  (지남)" else "", 20f, c.color, true).apply {
-                gravity = Gravity.START
-                maxLines = 2
-                ellipsize = TextUtils.TruncateAt.END
-            }, lp(MATCH_PARENT, WRAP_CONTENT))
-            r.addView(right, lp(0, WRAP_CONTENT, 1f, 8))
-            c0.addView(r, lp(MATCH_PARENT, WRAP_CONTENT, 0f, 0, 4, 0, 4))
+            c0.addView(alarmRow(a, highlight = false) { confirmDelete(a) }, lp(MATCH_PARENT, WRAP_CONTENT, 0f, 0, 4, 0, 4))
         }
         c0.addView(tv("닫기", 18f, ACCENT, true).apply {
             setOnClickListener { listDialog?.dismiss() }
@@ -1035,6 +1167,54 @@ class MainActivity : Activity() {
         dlg.show()
         dlg.window?.setLayout((resources.displayMetrics.widthPixels * 0.94).toInt(), WRAP_CONTENT)
         listDialog = dlg
+    }
+
+    /** 목록 한 줄: 왼쪽 날짜·시각(오늘은 빨강), 오른쪽 내용. highlight = 방금 넣은 것 */
+    private fun alarmRow(a: Alarm, highlight: Boolean, onClick: (() -> Unit)?): View {
+        val now = System.currentTimeMillis()
+        val today = LocalDate.now()
+        val x = Fmt.ldt(a.time)
+        val d = Fmt.listDate(x)
+        val isToday = d == today
+        val past = a.time <= now
+        val c = Cats.of(a.cat)
+        val rel = Fmt.rel(d)
+
+        val r = row().apply {
+            gravity = Gravity.CENTER_VERTICAL
+            background = when {
+                highlight -> box(ACCENT_BG, ACCENT, 14, 5)
+                isToday -> box(TODAY_BG, RED, 14)
+                else -> box(CARD, LINE, 14)
+            }
+            setPadding(dp(10), dp(12), dp(12), dp(12))
+            if (onClick != null) setOnClickListener { onClick() }
+            if (past && !highlight) alpha = 0.5f
+        }
+        val left = col().apply { gravity = Gravity.CENTER_HORIZONTAL }
+        if (isToday) {
+            left.addView(tv("오늘", 17f, Color.WHITE, true).apply {
+                background = box(RED, 0, 8)
+                setPadding(dp(12), dp(1), dp(12), dp(2))
+            }, lp(WRAP_CONTENT, WRAP_CONTENT))
+        } else if (rel.isNotEmpty()) {
+            left.addView(tv(rel, 17f, ACCENT, true), lp(WRAP_CONTENT, WRAP_CONTENT))
+        }
+        left.addView(tv(Fmt.date(d), 14f, if (isToday) RED else SUB, isToday), lp(WRAP_CONTENT, WRAP_CONTENT, 0f, 0, 2))
+        left.addView(tv(Fmt.listTime(x), 17f, if (isToday) RED else INK, true), lp(WRAP_CONTENT, WRAP_CONTENT))
+        r.addView(left, lp(dp(100), WRAP_CONTENT))
+
+        val tag = when {
+            a.missed -> "  (놓침)"
+            past -> "  (지남)"
+            else -> ""
+        }
+        r.addView(tv("${c.emoji} ${Fmt.sentence(a)}$tag", 20f, c.color, true).apply {
+            gravity = Gravity.START
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }, lp(0, WRAP_CONTENT, 1f, 8))
+        return r
     }
 
     private fun confirmDelete(a: Alarm) {

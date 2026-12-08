@@ -9,7 +9,6 @@ import java.time.LocalDateTime
 import java.time.LocalTime
 import java.time.ZoneId
 import java.time.temporal.ChronoUnit
-import kotlin.math.abs
 
 /** 알림 종류 — 말한 내용에서 단어를 보고 아이콘·색만 자동으로 붙임 (사용자가 고르지 않음) */
 data class Cat(val key: String, val emoji: String, val label: String, val color: Int, val phrase: String)
@@ -63,6 +62,8 @@ data class Alarm(
     val created: Long,   // 맞춘 시각
     val event: Long = -1L,
     val part: String = "",
+    val rings: Int = 0,          // 아무도 안 꺼서 저절로 다시 울린 횟수
+    val missed: Boolean = false, // 끝까지 안 꺼서 '놓친 알림'이 됨
 ) {
     fun eventDate(): LocalDate? = if (event >= 0) LocalDate.ofEpochDay(event) else null
 }
@@ -85,7 +86,8 @@ object AlarmStore {
                 out += Alarm(
                     o.getInt("id"), o.getLong("time"), o.optString("cat", "memo"),
                     o.optString("memo", ""), o.optLong("created", 0L),
-                    o.optLong("event", -1L), o.optString("part", "")
+                    o.optLong("event", -1L), o.optString("part", ""),
+                    o.optInt("rings", 0), o.optBoolean("missed", false)
                 )
             }
         } catch (_: Exception) {
@@ -101,6 +103,7 @@ object AlarmStore {
                 JSONObject().put("id", it.id).put("time", it.time).put("cat", it.cat)
                     .put("memo", it.memo).put("created", it.created)
                     .put("event", it.event).put("part", it.part)
+                    .put("rings", it.rings).put("missed", it.missed)
             )
         }
         prefs(ctx).edit().putString(KEY, arr.toString()).apply()
@@ -139,29 +142,8 @@ object AlarmStore {
         if (list.removeAll { it.time < cut }) save(ctx, list)
     }
 
-    // ---------- 오전/오후/저녁 줄에 보이는 시각 3개 (앱을 껐다 켜도 기억) ----------
-    private fun defaultRow(period: String) = when (period) {
-        "am" -> listOf(7, 8, 9)
-        "pm" -> listOf(12, 15, 17)
-        else -> listOf(20, 21, 22)
-    }
-
-    @Synchronized
-    fun row(ctx: Context, period: String): List<Int> {
-        val s = prefs(ctx).getString("row_$period", null) ?: return defaultRow(period)
-        val l = s.split(",").mapNotNull { it.trim().toIntOrNull() }
-        return if (l.size == 3) l else defaultRow(period)
-    }
-
-    /** 새로 고른 시각이 줄에 없으면, 가장 가까운 시각을 빼고 그 자리에 넣음 */
-    @Synchronized
-    fun pushHour(ctx: Context, period: String, h: Int) {
-        val cur = row(ctx, period)
-        if (h in cur) return
-        val closest = cur.minByOrNull { abs(it - h) } ?: return
-        val next = (cur - closest + h).sorted()
-        prefs(ctx).edit().putString("row_$period", next.joinToString(",")).apply()
-    }
+    /** 끝까지 안 끈 알림들 (첫 화면 빨간 줄) */
+    fun missed(ctx: Context): List<Alarm> = load(ctx).filter { it.missed }
 }
 
 object Fmt {
@@ -174,18 +156,37 @@ object Fmt {
     /** 10월 31일 토요일 */
     fun dateLong(d: LocalDate) = "${d.monthValue}월 ${d.dayOfMonth}일 ${dow(d)}요일"
 
-    /** 버튼과 같은 말로: 오전 4~11시, 낮 12시, 오후 1~5시, 저녁 6~11시, 새벽 */
+    /** 시각판과 같은 말로: 새벽 12~5시, 오전 6~11시, 낮 12시, 오후 1~5시, 저녁 6~11시 */
     fun kor(t: LocalTime): String {
         val h = t.hour
         val (w, hh) = when (h) {
-            in 0..3 -> "새벽" to (if (h == 0) 12 else h)
-            in 4..11 -> "오전" to h
+            in 0..5 -> "새벽" to (if (h == 0) 12 else h)
+            in 6..11 -> "오전" to h
             12 -> "낮" to 12
             in 13..17 -> "오후" to h - 12
             else -> "저녁" to h - 12
         }
         return "$w ${hh}시" + if (t.minute > 0) " ${t.minute}분" else ""
     }
+
+    /** 내일(수) 12/9  또는  12/14(월) */
+    fun dateText(d: LocalDate): String {
+        val r = rel(d)
+        return if (r.isNotEmpty()) "$r(${dow(d)}) ${d.monthValue}/${d.dayOfMonth}"
+        else "${d.monthValue}/${d.dayOfMonth}(${dow(d)})"
+    }
+
+    /** 밤 12시(자정)는 앞날의 "밤 12시"로 보여줌 */
+    fun isMidnight(x: LocalDateTime) = x.hour == 0 && x.minute == 0
+
+    /** 내일(수) 12/9 · 저녁 9시  /  오늘(화) 12/8 · 밤 12시 */
+    fun whenText(x: LocalDateTime, sep: String = " · "): String =
+        if (isMidnight(x)) dateText(x.toLocalDate().minusDays(1)) + sep + "밤 12시"
+        else dateText(x.toLocalDate()) + sep + kor(x.toLocalTime())
+
+    /** 목록용: 날짜 칸(12/8(화))과 시각 칸(밤 12시) — 자정은 앞날로 */
+    fun listDate(x: LocalDateTime): LocalDate = if (isMidnight(x)) x.toLocalDate().minusDays(1) else x.toLocalDate()
+    fun listTime(x: LocalDateTime): String = if (isMidnight(x)) "밤 12시" else kor(x.toLocalTime())
 
     /** 오늘/내일/모레, 그 외엔 "" */
     fun rel(d: LocalDate, from: LocalDate = LocalDate.now()): String =
@@ -201,7 +202,7 @@ object Fmt {
 
     fun dateTime(ms: Long): String {
         val x = ldt(ms)
-        return "${date(x.toLocalDate())} ${kor(x.toLocalTime())}"
+        return "${date(listDate(x))} ${listTime(x)}"
     }
 
     fun toMs(x: LocalDateTime): Long = x.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()

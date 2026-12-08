@@ -43,6 +43,7 @@ object AlarmScheduler {
         AlarmStore.prune(ctx)
         val now = System.currentTimeMillis()
         for (a in AlarmStore.load(ctx)) {
+            if (a.missed) continue
             when {
                 a.time > now -> schedule(ctx, a)
                 a.time > now - 12 * 3600_000L -> schedule(ctx, a.copy(time = now + 10_000L))
@@ -58,13 +59,23 @@ object Actions {
         stopRinging(ctx, id)
     }
 
-    fun snooze(ctx: Context, id: Int, minutes: Int) {
+    fun snooze(ctx: Context, id: Int, minutes: Int) =
+        snoozeTo(ctx, id, System.currentTimeMillis() + minutes * 60_000L)
+
+    /** 정한 시각에 다시 울리게 (사람이 고른 것이니 자동 반복 횟수는 처음부터) */
+    fun snoozeTo(ctx: Context, id: Int, at: Long) {
         val a = AlarmStore.get(ctx, id)
         if (a != null) {
-            val n = a.copy(time = System.currentTimeMillis() + minutes * 60_000L)
+            val n = a.copy(time = at, rings = 0, missed = false)
             AlarmStore.put(ctx, n)
             AlarmScheduler.schedule(ctx, n)
         }
+        stopRinging(ctx, id)
+    }
+
+    /** 다른 날·시각 고르기: 소리만 끄고, 알람은 앱에서 새 시각을 고를 때까지 그대로 둠 */
+    fun silence(ctx: Context, id: Int) {
+        AlarmScheduler.cancel(ctx, id)
         stopRinging(ctx, id)
     }
 
